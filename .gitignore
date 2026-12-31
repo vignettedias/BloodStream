@@ -1,0 +1,5 @@
+/llm-gateway.exe
+*.exe
+tools/*.log
+tools/*.pid
+
