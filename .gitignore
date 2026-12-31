@@ -3,3 +3,8 @@
 tools/*.log
 tools/*.pid
 
+# never commit credentials
+.env
+.env.*
+*.key
+*.gemini_key

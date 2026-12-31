@@ -1,8 +1,10 @@
 // Minimal mock OpenAI-compatible SSE upstream for testing the Blood gateway.
-// Run: node tools/mock-upstream.mjs [port]   (default port 9000)
+// Run: node tools/mock-upstream.mjs [port] [expectPrefix]   (default port 9000)
+// With expectPrefix, requests whose path does not start with it get 404.
 import http from 'node:http';
 
 const port = Number(process.argv[2] ?? 9000);
+const expectPrefix = process.argv[3] ?? '';
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 
 const server = http.createServer(async (req, res) => {
@@ -10,7 +12,13 @@ const server = http.createServer(async (req, res) => {
   for await (const c of req) chunks.push(c);
   const body = Buffer.concat(chunks).toString('utf8');
   const auth = req.headers.authorization ? 'present' : 'absent';
-  console.log(new Date().toISOString(), req.method, req.url, 'auth=' + auth, 'bytes=' + body.length);
+  const prefixOk = !expectPrefix || req.url.startsWith(expectPrefix);
+  console.log(new Date().toISOString(), req.method, req.url, 'auth=' + auth, 'bytes=' + body.length, 'prefix=' + (prefixOk ? 'ok' : 'MISSING'));
+  if (!prefixOk) {
+    res.writeHead(404, { 'content-type': 'text/plain' });
+    res.end('missing expected prefix ' + expectPrefix + '\n');
+    return;
+  }
 
   const isChat = req.method === 'POST' && req.url.endsWith('/chat/completions');
   const isStream = req.method === 'GET' && req.url.includes('/stream');

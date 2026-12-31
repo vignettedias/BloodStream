@@ -40,6 +40,7 @@ priv struct Cli {
     @cli.Command(last_wins: true, value_name: "K", help: "tokens per stream (default: --duration-ms / --interval-ms, rounded up)") chunks: Option<u64>,
     @cli.Command(last_wins: true, default: "0", value_name: "W", help: "gateway worker tasks (0 = auto)") workers: u64,
     @cli.Command(last_wins: true, value_name: "URL", help: "upstream origin for --serve, such as http://127.0.0.1:9000") upstream: Option<str>,
+    @cli.Command(last_wins: true, value_name: "PATH", help: "path prefix for --serve upstream routes, such as /v1beta/openai") path_prefix: Option<str>,
     @cli.Command(last_wins: true, default: "8080", value_name: "PORT", help: "loopback port for --serve") port: u16,
 }
 
@@ -129,10 +130,10 @@ priv layer Exchange.Gateway: http.Exchange {
 }
 
 /// Runs on a worker, which is free again as soon as it returns: the reactor drives the stream.
-priv layer WorkerHandler.Gateway(upstream: str): http.WorkerHandler {
+priv layer WorkerHandler.Gateway(upstream: str, prefix: str): http.WorkerHandler {
     fn handle(meta: http.RequestMeta, mut req: http.Request, _body: http.CompletedBody) -> http.Outcome {
         try {
-            let request = upstream_request(upstream, meta.route_id, req)?
+            let request = upstream_request(upstream, prefix, meta.route_id, req)?
             http.Outcome.Pipe { upstream: move request }
         } catch {
             _ => http.Outcome.Reply(http.Response.status(400u16)),
@@ -141,18 +142,19 @@ priv layer WorkerHandler.Gateway(upstream: str): http.WorkerHandler {
 }
 
 /// The upstream call for `req`: same path, query and JSON body, plus the caller's `Authorization`.
-priv fn upstream_request(origin: str, route: u32, req: http.Request) -> http.ClientRequest
+/// `prefix` is prepended to the upstream path (for example `/v1beta/openai`), or empty.
+priv fn upstream_request(origin: str, prefix: str, route: u32, req: http.Request) -> http.ClientRequest
     fails { http.InvalidHeader, std.Malformed }
 {
     let out: http.ClientRequest = if route == ROUTE_CHAT {
         let body = std.bytes.to_str(req.body_bytes())?
-        http.ClientRequest.post("$origin/v1/chat/completions").with_json_body(body)
+        http.ClientRequest.post("$origin$prefix/v1/chat/completions").with_json_body(body)
     } else {
         let query = std.bytes.to_str(req.query())?
         if query.is_empty() {
-            http.ClientRequest.get("$origin/v1/stream")
+            http.ClientRequest.get("$origin$prefix/v1/stream")
         } else {
-            http.ClientRequest.get("$origin/v1/stream?$query")
+            http.ClientRequest.get("$origin$prefix/v1/stream?$query")
         }
     }
     if req.header("Authorization") is .Some(credentials) {
@@ -200,7 +202,9 @@ priv fn bind_gateway(port: u16, streams: u64) -> (http.BoundServer, http.ServerH
 }
 
 /// Serves `srv` until its handle shuts it down, then closes `pool` and joins its workers.
-priv fn run_gateway(move srv: http.BoundServer, pool: http.WorkerPool, origin: str, streams: u64)
+/// `secure_upstream` selects `tls.Unaudited` (pre-alpha, unaudited) instead of fail-closed
+/// `tls.Disabled`, for `https://` upstreams; plain HTTP and the self-test keep `tls.Disabled`.
+priv fn run_gateway(move srv: http.BoundServer, pool: http.WorkerPool, origin: str, prefix: str, streams: u64, secure_upstream: bool)
     needs { http.HostLookup, std.sys.Net, std.sys.Poll, std.sys.Clock, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
     fails { Stop }
 {
@@ -208,18 +212,32 @@ priv fn run_gateway(move srv: http.BoundServer, pool: http.WorkerPool, origin: s
         client: http.ClientReactorConfig.default().with_allow_http(true).with_allow_private_ips(true),
         max_in_flight: streams + 64,
     }
-    let fault: str = provide { http.SseHub.None, WorkerHandler.Gateway(origin) } {
+    let fault: str = provide { http.SseHub.None, WorkerHandler.Gateway(origin, prefix) } {
         scope {
             let workers = fork { pool.run() }
             defer pool.close()
-            let ended: str = provide { http.WorkerLane.FromPool(pool) } {
-                provide { tls.Disabled, Exchange.Gateway, http.Ticker.None, http.PipeLane.Live(pipe) } {
-                    try {
-                        srv.run()?
-                        ""
-                    } catch {
-                        std.sys.IoError { kind, .. } => "$kind",
-                        _ => "two routes conflict",
+            let ended: str = if secure_upstream {
+                provide { http.WorkerLane.FromPool(pool) } {
+                    provide { tls.Unaudited, Exchange.Gateway, http.Ticker.None, http.PipeLane.Live(pipe) } {
+                        try {
+                            srv.run()?
+                            ""
+                        } catch {
+                            std.sys.IoError { kind, .. } => "$kind",
+                            _ => "two routes conflict",
+                        }
+                    }
+                }
+            } else {
+                provide { http.WorkerLane.FromPool(pool) } {
+                    provide { tls.Disabled, Exchange.Gateway, http.Ticker.None, http.PipeLane.Live(pipe) } {
+                        try {
+                            srv.run()?
+                            ""
+                        } catch {
+                            std.sys.IoError { kind, .. } => "$kind",
+                            _ => "two routes conflict",
+                        }
                     }
                 }
             }
@@ -601,7 +619,7 @@ priv fn self_test(plan: Plan, workers: u64) -> u8
             seen
         }
         // A host name rather than 127.0.0.1, because the cache never stores IP literals.
-        let fault: str = try { run_gateway(move srv, pool, "http://localhost:$upstream_port", plan.streams)?; "" } catch {
+        let fault: str = try { run_gateway(move srv, pool, "http://localhost:$upstream_port", "", plan.streams, false)?; "" } catch {
             Stop { message } => message,
         }
         let seen = driver.join_ok()
@@ -637,6 +655,7 @@ priv fn serve(args: Cli, workers: u64) -> u8
         http.BadUrl { .. } => fail Stop { message: "--upstream $given is not an http or https URL" },
     }
     if url.target != "/" { fail Stop { message: "--upstream takes an origin without a path, got $given" } }
+    let prefix = normalize_prefix(args.path_prefix.clone() ?? "")?
     check_descriptors(args.streams * 2 + SPARE_DESCRIPTORS)?
     http.HostLookup.prewarm([url.host.clone()]) catch {
         _ => fail Stop { message: "could not resolve ${url.host}" },
@@ -646,9 +665,25 @@ priv fn serve(args: Cli, workers: u64) -> u8
     let (srv, handle) = bind_gateway(args.port, args.streams)?
     defer handle.release()
     let origin = http.origin(url)
-    std.sys.Stdio.eprintln("llm-gateway: serving http://127.0.0.1:${srv.port()} from $origin with $workers workers, up to ${args.streams} streams")
-    run_gateway(move srv, pool, origin, args.streams)?
+    let secure_upstream = origin.starts_with("https://")
+    std.sys.Stdio.eprintln("llm-gateway: serving http://127.0.0.1:${srv.port()} from $origin$prefix with $workers workers, up to ${args.streams} streams")
+    if secure_upstream {
+        std.sys.Stdio.eprintln("llm-gateway: https upstream uses tls.Unaudited (pre-alpha, unaudited; not for production)")
+    }
+    run_gateway(move srv, pool, origin, prefix, args.streams, secure_upstream)?
     0
+}
+
+/// `--path-prefix` normalized to either empty or `/segment...` with no trailing slash.
+priv fn normalize_prefix(given: str) -> str fails { Stop } {
+    let trimmed = given.trim()
+    if trimmed.is_empty() { return "" }
+    if !trimmed.starts_with("/") { fail Stop { message: "--path-prefix must start with /, got $given" } }
+    if trimmed.contains("?") || trimmed.contains("#") { fail Stop { message: "--path-prefix must be a path without ? or #, got $given" } }
+    let end = trimmed.len()
+    while end > 0 && trimmed.byte(end - 1) == 47u8 { end -= 1 }
+    if end == 0 { return "" }
+    trimmed[..end].clone()
 }
 
 priv fn run(args: Cli) -> u8
@@ -694,6 +729,7 @@ priv fn test_cli(duration_ms: u64, chunks: Option<u64>, interval_ms: Option<u64>
         chunks,
         workers: 0,
         upstream: .None,
+        path_prefix: .None,
         port: 8080,
     }
 }
@@ -730,13 +766,17 @@ test "plan_from rejects huge chunks and interval_ms without overflowing" {
 }
 
 priv fn test_request(route: u32, raw: str) -> Option<http.ClientRequest> {
+    test_request_with_prefix(route, "", raw)
+}
+
+priv fn test_request_with_prefix(route: u32, prefix: str, raw: str) -> Option<http.ClientRequest> {
     let rx: std.bytes.Bytes = std.bytes.Bytes.with_capacity(raw.len())
     rx.push_str(raw)
     let scan: u64 = 0u64
     match http.next_request(rx.view_of(), mut scan, rx.len()) {
         http.Parsed.Whole { req: wire } => {
             let req: http.Request = http.Request.from_wire(wire, move rx)
-            let res: Option<http.ClientRequest> = try upstream_request("http://127.0.0.1:9000", route, req)
+            let res: Option<http.ClientRequest> = try upstream_request("http://127.0.0.1:9000", prefix, route, req)
             res
         },
         _ => .None,
@@ -760,4 +800,35 @@ test "upstream_request omits trailing question mark when query is empty" {
     let chat = test_request(ROUTE_CHAT, "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")
     let .Some(chat_out) = chat else { assert false; return }
     assert chat_out.url == "http://127.0.0.1:9000/v1/chat/completions"
+}
+
+test "normalize_prefix trims slashes and rejects non-paths" {
+    let plain = match (try normalize_prefix("/v1beta/openai/")) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; return },
+    }
+    assert plain == "/v1beta/openai"
+    let padded = match (try normalize_prefix("  /v1beta/openai//  ")) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; return },
+    }
+    assert padded == "/v1beta/openai"
+    let root = match (try normalize_prefix("/")) {
+        .Ok(p) => p,
+        .Err(_) => { assert false; return },
+    }
+    assert root.is_empty()
+    assert (try normalize_prefix("v1beta/openai")) is .Err(_)
+    assert (try normalize_prefix("/v1beta?x=1")) is .Err(_)
+    assert (try normalize_prefix("/v1beta#frag")) is .Err(_)
+}
+
+test "upstream_request prepends the path prefix" {
+    let chat = test_request_with_prefix(ROUTE_CHAT, "/v1beta/openai", "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Length: 2\r\n\r\n{}")
+    let .Some(chat_out) = chat else { assert false; return }
+    assert chat_out.url == "http://127.0.0.1:9000/v1beta/openai/v1/chat/completions"
+
+    let stream = test_request_with_prefix(ROUTE_STREAM, "/v1beta/openai", "GET /v1/stream?id=7 HTTP/1.1\r\nHost: localhost\r\n\r\n")
+    let .Some(stream_out) = stream else { assert false; return }
+    assert stream_out.url == "http://127.0.0.1:9000/v1beta/openai/v1/stream?id=7"
 }
